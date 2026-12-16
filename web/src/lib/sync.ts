@@ -18,6 +18,21 @@ export interface Utxo {
   freezer: Hex // BE
   spent: boolean
   frozen: boolean
+  /**
+   * Same commitment as an earlier leaf. The nullifier is Poseidon(commitment, sk) with no leaf
+   * position, so only one copy can ever be spent: later copies are excluded from the balance
+   * and from input selection.
+   */
+  duplicate?: boolean
+}
+
+/** Flag every note whose nullifier already appeared at a lower leaf index. */
+export function markDuplicates(utxos: Utxo[]): void {
+  const seen = new Set<string>()
+  for (const u of [...utxos].sort((a, b) => a.index - b.index)) {
+    u.duplicate = seen.has(u.nullifier)
+    seen.add(u.nullifier)
+  }
 }
 
 export interface SyncState {
@@ -165,6 +180,8 @@ export class ShieldedWallet implements NoteSource {
       this.nextBlock = head + 1n
     }
 
+    markDuplicates(this.utxos)
+
     // spent + frozen status for our unspent UTXOs
     const nulls = await fetchNullifiers(this.client, this.app, BigInt(0), head)
     for (const u of this.utxos) {
@@ -242,6 +259,7 @@ export class RemoteWallet implements NoteSource {
       }
     }
     this.utxos.sort((a, b) => a.index - b.index)
+    markDuplicates(this.utxos)
     const live = this.utxos.filter((u) => !u.spent)
     if (live.length) {
       const spent = await checkNullifiers(this.chainId, live.map((u) => u.nullifier))

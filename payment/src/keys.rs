@@ -5,6 +5,7 @@ use ark_ff::PrimeField;
 use ark_r1cs_std::{
     R1CSVar,
     alloc::AllocVar,
+    boolean::Boolean,
     convert::ToBitsGadget,
     eq::EqGadget,
     fields::fp::FpVar,
@@ -76,6 +77,11 @@ impl Keypair {
 /// Circuit type for Edwards curve points
 type EdwardsVar = AffineVar<EdwardsConfig, FpVar<Fr>>;
 
+/// Order of the BabyJubJub prime subgroup as an element of the circuit field.
+pub(crate) fn subgroup_order() -> Fr {
+    Fr::from_bigint(EdFr::MODULUS).expect("subgroup order is smaller than the circuit field")
+}
+
 /// Proves that pk = sk * G (keypair relationship)
 /// This ensures the prover knows the secret key for the claimed public key
 ///
@@ -102,6 +108,12 @@ pub fn keypair_gadget(
     // 2. Convert secret key to bits for scalar multiplication
     // EdwardsAffine uses Fr as scalar field, so we can use sk directly
     let sk_bits = sk.to_bits_le()?;
+
+    // The subgroup order is about 1/8 of the circuit field, so sk and sk + k·order give the same
+    // public key. Nullifiers hash sk: accept only the canonical one, or a note could be spent
+    // once per equivalent key.
+    let max_sk = (subgroup_order() - Fr::from(1u64)).into_bigint();
+    Boolean::enforce_smaller_or_equal_than_le(&sk_bits, max_sk)?;
 
     // 3. Perform scalar multiplication: computed_pk = sk × G
     let computed_pk = generator_var.scalar_mul_le(sk_bits.iter())?;

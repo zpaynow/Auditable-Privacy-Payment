@@ -5,6 +5,7 @@ mod memo;
 mod merkle_tree;
 mod nullifier;
 pub mod poseidon;
+mod range;
 mod utxo;
 
 mod error;

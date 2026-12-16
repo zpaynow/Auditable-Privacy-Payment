@@ -1,7 +1,7 @@
 use crate::{
     AzError, Keypair, MTProof, OpenCommitment, PublicKey, audit_gadget::audit_encrypt_gadget,
     commitment::commitment_gadget, ext::memos_hash, keys::keypair_gadget,
-    merkle_tree::merkle_proof_gadget, nullifier::nullifier_gadget,
+    merkle_tree::merkle_proof_gadget, nullifier::nullifier_gadget, range::enforce_amount_range,
 };
 use ark_bn254::Fr;
 use ark_r1cs_std::{
@@ -145,8 +145,29 @@ pub struct UtxoOutput {
 
 impl ConstraintSynthesizer<Fr> for UtxoCircuit {
     fn generate_constraints(self, cs: ConstraintSystemRef<Fr>) -> Result<(), SynthesisError> {
-        assert!(self.inputs.len() > 0);
         let utxo = self.publics();
+        let sk = self.keypair.secret_to_fq();
+        let output_amounts: Vec<Fr> = self
+            .outputs
+            .iter()
+            .map(|o| Fr::from(o.commitment.amount))
+            .collect();
+        self.synthesize(cs, utxo, sk, &output_amounts)
+    }
+}
+
+impl UtxoCircuit {
+    /// Constraint generation with the prover-controlled field elements passed explicitly.
+    /// A malicious prover is not limited to the Rust types (`u128`, `EdFr`), so tests use this
+    /// to feed arbitrary field elements for the secret key and the output amounts.
+    fn synthesize(
+        self,
+        cs: ConstraintSystemRef<Fr>,
+        utxo: Utxo,
+        sk_fr: Fr,
+        output_amounts: &[Fr],
+    ) -> Result<(), SynthesisError> {
+        assert!(!self.inputs.is_empty());
 
         // Allocate public inputs
         let nullifiers_vars: Vec<FpVar<Fr>> = utxo
@@ -170,7 +191,6 @@ impl ConstraintSynthesizer<Fr> for UtxoCircuit {
         let merkle_root_var = FpVar::new_input(cs.clone(), || Ok(utxo.merkle_root))?;
 
         // Allocate private witness data
-        let sk_fr = self.keypair.secret_to_fq();
         let sk_var = FpVar::<Fr>::new_witness(cs.clone(), || Ok(sk_fr))?;
 
         // Public key coordinates in their native Fq field for keypair proof
@@ -237,7 +257,8 @@ impl ConstraintSynthesizer<Fr> for UtxoCircuit {
             let comm = &output.commitment;
 
             // 1. Allocate output commitment fields
-            let amount_var = FpVar::new_witness(cs.clone(), || Ok(Fr::from(comm.amount)))?;
+            let amount_var = FpVar::new_witness(cs.clone(), || Ok(output_amounts[i]))?;
+            enforce_amount_range(&amount_var)?;
             let blind_var = FpVar::new_witness(cs.clone(), || Ok(comm.blind))?;
             let owner_x_var = FpVar::new_witness(cs.clone(), || Ok(comm.owner.x))?;
             let owner_y_var = FpVar::new_witness(cs.clone(), || Ok(comm.owner.y))?;
@@ -265,7 +286,9 @@ impl ConstraintSynthesizer<Fr> for UtxoCircuit {
             ));
         }
 
-        // 7. Verify balance: for each asset, inputs == outputs
+        // 7. Verify balance: for each asset, inputs == outputs. Output amounts are range-checked
+        // above; input amounts come from notes already in the tree (a uint128 deposit or a
+        // range-checked output), so neither sum can wrap the field.
         input_amount.enforce_equal(&output_amount)?;
 
         // 8. Prove audit encryption correctness (if audit is enabled)
@@ -386,5 +409,87 @@ mod tests {
         circuit.clone().generate_constraints(cs.clone()).unwrap();
         assert!(cs.is_satisfied().unwrap());
         println!("Circuit has {} constraints", cs.num_constraints());
+    }
+
+    /// One input note of 100 and two zero-value outputs owned by the same key.
+    fn one_in_two_out() -> UtxoCircuit {
+        let rng = &mut ChaCha20Rng::from_seed([7u8; 32]);
+        let keypair = Keypair::generate(rng);
+        let mut merkle = MerkleTree::new(0, MemoryStorage::default()).unwrap();
+        let input = OpenCommitment::generate(rng, 1, 100, keypair.public);
+        let index = merkle.add_leaf(input.commit()).unwrap();
+        merkle.commit().unwrap();
+        let merkle_proof = merkle.generate_proof(index).unwrap();
+        let outputs = (0..2)
+            .map(|_| {
+                let commitment = OpenCommitment::generate(rng, 1, 0, keypair.public);
+                let memo = commitment.memo_encrypt(rng).unwrap();
+                UtxoOutput { commitment, memo }
+            })
+            .collect();
+        UtxoCircuit {
+            keypair,
+            inputs: vec![UtxoInput { commitment: input, merkle_proof }],
+            outputs,
+            audit: None,
+        }
+    }
+
+    /// Synthesize with chosen output amounts, recomputing the public commitments to match.
+    fn satisfied_with_amounts(amounts: [Fr; 2]) -> bool {
+        let circuit = one_in_two_out();
+        let mut utxo = circuit.publics();
+        for (i, o) in circuit.outputs.iter().enumerate() {
+            let c = &o.commitment;
+            utxo.commitments[i] = crate::poseidon::poseidon_hash(&[
+                Fr::from(c.asset),
+                amounts[i],
+                c.blind,
+                c.owner.x,
+                c.owner.y,
+            ]);
+        }
+        let sk = circuit.keypair.secret_to_fq();
+        let cs = ConstraintSystem::<Fr>::new_ref();
+        circuit.synthesize(cs.clone(), utxo, sk, &amounts).unwrap();
+        cs.is_satisfied().unwrap()
+    }
+
+    #[test]
+    fn test_output_amounts_cannot_wrap_the_field() {
+        let total = Fr::from(100u64);
+        assert!(satisfied_with_amounts([Fr::from(70u64), Fr::from(30u64)]));
+        assert!(satisfied_with_amounts([total, Fr::from(0u64)]));
+        assert!(!satisfied_with_amounts([Fr::from(70u64), Fr::from(31u64)]));
+        // huge + "negative" still sums to 100 in the field: must be rejected
+        for huge in [Fr::from(101u64), Fr::from(1u128 << 100), Fr::from(u128::MAX)] {
+            assert!(!satisfied_with_amounts([huge, total - huge]));
+            assert!(!satisfied_with_amounts([total - huge, huge]));
+        }
+    }
+
+    #[test]
+    fn test_equivalent_secret_key_cannot_make_a_second_nullifier() {
+        let circuit = one_in_two_out();
+        let mut utxo = circuit.publics();
+        let sk = circuit.keypair.secret_to_fq() + crate::keys::subgroup_order();
+        // same public key, different nullifier for the same note
+        let nullifier =
+            crate::poseidon::poseidon_hash(&[circuit.inputs[0].commitment.commit(), sk]);
+        assert_ne!(nullifier, utxo.nullifiers[0]);
+        utxo.nullifiers[0] = nullifier;
+        // value-preserving outputs, so only the key is wrong
+        let amounts = [Fr::from(100u64), Fr::from(0u64)];
+        let c = &circuit.outputs[0].commitment;
+        utxo.commitments[0] = crate::poseidon::poseidon_hash(&[
+            Fr::from(c.asset),
+            amounts[0],
+            c.blind,
+            c.owner.x,
+            c.owner.y,
+        ]);
+        let cs = ConstraintSystem::<Fr>::new_ref();
+        circuit.synthesize(cs.clone(), utxo, sk, &amounts).unwrap();
+        assert!(!cs.is_satisfied().unwrap());
     }
 }

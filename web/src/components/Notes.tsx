@@ -22,8 +22,11 @@ export function Notes({
   const DECIMALS = token.decimals
   const SYMBOL = token.symbol
   const live = sync?.utxos.filter((u) => !u.spent) ?? []
-  const spendable = live.filter((u) => !u.frozen).reduce((s, u) => s + u.amount, 0n)
-  const frozen = live.filter((u) => u.frozen).reduce((s, u) => s + u.amount, 0n)
+  const unique = live.filter((u) => !u.duplicate)
+  const spendable = unique.filter((u) => !u.frozen).reduce((s, u) => s + u.amount, 0n)
+  const frozen = unique.filter((u) => u.frozen).reduce((s, u) => s + u.amount, 0n)
+  const dupes = live.filter((u) => u.duplicate)
+  const duplicated = dupes.reduce((s, u) => s + u.amount, 0n)
 
   const copy = async () => {
     try {
@@ -56,6 +59,13 @@ export function Notes({
           <small>{SYMBOL}</small>
         </div>
         {frozen > 0n && <p className="hint">{formatAmount(frozen, DECIMALS)} {SYMBOL} frozen by the auditor</p>}
+        {dupes.length > 0 && (
+          <p className="hint" style={{ color: 'var(--warn)' }}>
+            {dupes.length} duplicate note{dupes.length > 1 ? 's' : ''} ({formatAmount(duplicated, DECIMALS)} {SYMBOL}) not
+            counted: {dupes.length > 1 ? 'they repeat' : 'it repeats'} an earlier note's commitment, and only one copy can
+            ever be spent. If this was a payment to you, ask the sender to pay again with a fresh note.
+          </p>
+        )}
       </div>
 
       <div>
@@ -94,7 +104,17 @@ export function Notes({
                   <td>{u.index}</td>
                   <td className="num">{formatAmount(u.amount, DECIMALS)}</td>
                   <td className="mono">{short(u.commitment, 6)}</td>
-                  <td>{u.frozen ? <span className="pill crit">frozen</span> : <span className="pill ok">spendable</span>}</td>
+                  <td>
+                    {u.duplicate ? (
+                      <span className="pill warn" title="Same commitment as an earlier note; only one copy can be spent">
+                        duplicate · unspendable
+                      </span>
+                    ) : u.frozen ? (
+                      <span className="pill crit">frozen</span>
+                    ) : (
+                      <span className="pill ok">spendable</span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

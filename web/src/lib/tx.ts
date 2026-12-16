@@ -124,7 +124,7 @@ export async function deposit(ctx: Ctx, amount: bigint, onProgress: Progress): P
 // ----------------------------------------------------------------- transfer
 /** Pick inputs: two largest if we have ≥2 unspent, else one. Must cover `amount`. */
 export function selectInputs(utxos: Utxo[], amount: bigint): Utxo[] {
-  const live = utxos.filter((u) => !u.spent && !u.frozen && u.asset === ASSET_ID).sort((a, b) => (a.amount > b.amount ? -1 : 1))
+  const live = utxos.filter((u) => !u.spent && !u.frozen && !u.duplicate && u.asset === ASSET_ID).sort((a, b) => (a.amount > b.amount ? -1 : 1))
   if (live.length >= 2) {
     // prefer a pair that covers; try largest+each
     for (let i = 1; i < live.length; i++) {

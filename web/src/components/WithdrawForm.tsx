@@ -32,7 +32,7 @@ export function WithdrawForm({
   const agg = useAggregator(ctx.publicClient.chain?.id ?? 0)
   const useAgg = viaAgg && agg.info !== null
   const aggFee = agg.info ? BigInt(agg.info.withdraw_fee) : 0n
-  const live = sync?.utxos.filter((u) => !u.spent && !u.frozen) ?? []
+  const live = sync?.utxos.filter((u) => !u.spent && !u.frozen && !u.duplicate) ?? []
   const note = live.find((u) => u.index === selected) ?? null
 
   const submit = async (e: React.FormEvent) => {
